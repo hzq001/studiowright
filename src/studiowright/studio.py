@@ -36,6 +36,7 @@ from studiowright.flow.page import (
     PartialUpload,
     UnusualActivity,
     UpscaleRefused,
+    enforce_credit_cap,
     suffix_for,
 )
 from studiowright.flow.replies import is_uuid
@@ -125,6 +126,19 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+async def enforce_flow_budget(
+    flow: FlowPage, credits: int | None, max_credits: int | None
+) -> int | None:
+    """Check Flow's stated credit quote fail-closed, resetting the composer if blocked."""
+    if max_credits is None:
+        return credits
+    try:
+        return enforce_credit_cap(credits, max_credits)
+    except FlowError:
+        await flow.reset()
+        raise
 
 
 class Studio:
@@ -701,20 +715,19 @@ class Studio:
                 self.store.update_job(job_id, status="dry-run", result=result, finished=time.time())
                 await flow.reset()
                 return result
-            if (
-                request.max_credits is not None
-                and credits is not None
-                and credits > request.max_credits
-            ):
-                raise FlowError(
-                    f"Flow prices this clip at {credits} credits, above the limit of "
-                    f"{request.max_credits}; nothing was submitted"
-                )
+            credits = await enforce_flow_budget(flow, credits, request.max_credits)
+            attached_more = (options.mode is VideoMode.FRAMES and bool(request.end)) or (
+                options.mode is VideoMode.INGREDIENTS and bool(ref_ids)
+            )
             if options.mode is VideoMode.FRAMES and request.end:
                 await flow.set_end_frame(frame_ids[-1])
             if options.mode is VideoMode.INGREDIENTS:
                 for media_id in ref_ids:
                     await flow.attach_reference(media_id)
+            if attached_more and request.max_credits is not None:
+                credits = await enforce_flow_budget(
+                    flow, await flow.read_credit_price(), request.max_credits
+                )
             clips = await self._submit_guarded(
                 lambda: flow.generate_video(
                     request.prompt, on_ids=lambda ids: self._progress(job_id, "submitted", ids)

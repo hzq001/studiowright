@@ -29,6 +29,9 @@ MODEL_CAPTION = "span.caption"
 #: Omni 1.2 picks its length (3-15 s) with a slider instead of radios (seen 2026-11-07).
 DURATION_SLIDER = "flow-duration-slider input[type='range']"
 DURATION_VALUE = "flow-duration-slider .duration-slider-value"
+#: Flow's credit cost label inside the settings pane (locale-invariant Angular component).
+CREDIT_COST = "flow-credit-cost-label.settings-credit-cost"
+CREDIT_COST_ANY = "flow-credit-cost-label"
 
 BOX = "flow-prompt-box"
 COMPOSER = f"{BOX} [contenteditable='true']"

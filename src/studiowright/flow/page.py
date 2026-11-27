@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import CDPSession, FileChooser, Locator, Page
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from studiowright.browser import ChromeSession, DownloadCatcher, ensure_rendering
@@ -507,6 +508,40 @@ class FlowPage:
         await self.page.keyboard.press("Escape")
         await self.page.wait_for_timeout(250)
 
+    async def read_credit_price(
+        self, pane: Locator | None = None, *, settle_s: float = 1.5
+    ) -> int | None:
+        """Read Flow's stated credit quote from the settings pane, waiting briefly if needed."""
+        opened = pane is None
+        if pane is None:
+            pane = await self._settings_pane()
+        try:
+            deadline = time.monotonic() + settle_s
+            while True:
+                for loc in (
+                    pane.locator(s.CREDIT_COST).first,
+                    pane.locator(s.CREDIT_COST_ANY).last,
+                ):
+                    try:
+                        if await loc.count():
+                            parsed = parse_credit_label(await loc.inner_text(timeout=1500))
+                            if parsed is not None:
+                                return parsed
+                    except PlaywrightError:
+                        continue
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.15)
+            try:
+                return credit_price(await pane.inner_text())
+            except PlaywrightError:
+                return None
+        finally:
+            if opened:
+                with contextlib.suppress(PlaywrightError):
+                    await self.page.keyboard.press("Escape")
+                    await self.page.wait_for_timeout(200)
+
     async def apply_video_options(self, options: VideoOptions) -> int | None:
         """Set every video option; returns the credit price the pane shows, if readable."""
         pane = await self._settings_pane()
@@ -520,7 +555,7 @@ class FlowPage:
             await self._duration(pane, options.duration)
         await self._radio(pane, text=count_pattern(options.count))
         await self.page.wait_for_timeout(200)
-        price = credit_price(await pane.inner_text())
+        price = await self.read_credit_price(pane)
         await self.page.keyboard.press("Escape")
         await self.page.wait_for_timeout(250)
         return price
@@ -1086,15 +1121,41 @@ class FlowPage:
         return target
 
 
+_CREDIT_INT = re.compile(r"(?<!\d)\d+(?!\d)")
 _PRICE = re.compile(
-    r"(\d+)\s*(?:kredi|credits?|crédits?|créditos?|Credits?|Kredite?)", re.IGNORECASE
+    r"(\d+)\s*(?:kredi|credits?|crédits?|créditos?|Kredite?"
+    r"|个?点数|個?點數|个?积分|個?積分|クレジット|크레딧)",
+    re.IGNORECASE,
 )
 
 
+def parse_credit_label(label: str) -> int | None:
+    """Extract the sole integer token from Flow's credit cost label, or None if ambiguous."""
+    matches = _CREDIT_INT.findall(label)
+    return int(matches[0]) if len(matches) == 1 else None
+
+
 def credit_price(pane_text: str) -> int | None:
-    """The credit cost the settings pane states, e.g. "uses 12 credits" / "12 kredi"."""
+    """The credit cost the settings pane states, e.g. 'uses 12 credits' / '生成将消耗 15 个点数'."""
     matches = _PRICE.findall(pane_text)
     return int(matches[-1]) if matches else None
+
+
+def enforce_credit_cap(credits: int | None, max_credits: int | None) -> int | None:
+    """Enforce --max-credits fail-closed: block unreadable or over-budget quotes."""
+    if max_credits is None:
+        return credits
+    if credits is None:
+        raise FlowError(
+            f"Flow's credit price could not be read; refusing to submit with "
+            f"--max-credits {max_credits}; nothing was submitted"
+        )
+    if credits > max_credits:
+        raise FlowError(
+            f"Flow prices this clip at {credits} credits, above the limit of "
+            f"{max_credits}; nothing was submitted"
+        )
+    return credits
 
 
 def suffix_for(body_start: bytes, default: str) -> str:
