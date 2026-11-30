@@ -27,10 +27,18 @@ from playwright.async_api import Playwright, async_playwright
 from studiowright import paths
 from studiowright.browser import ChromeSession, attach, place_window
 from studiowright.doctor import OK, WARN, Doctor, check_project_page
+from studiowright.errors import (
+    AssetNotFound,
+    AuthRequired,
+    nothing_submitted,
+)
 from studiowright.flow import batchexecute as be
+from studiowright.flow import replies
 from studiowright.flow.options import ImageOptions, OptionError, VideoMode, VideoOptions
 from studiowright.flow.page import (
+    CLOCK_SLACK_S,
     FLOW_ROOT,
+    UNUSUAL,
     FlowError,
     FlowPage,
     PartialUpload,
@@ -110,6 +118,8 @@ class VideoRequest:
     max_credits: int | None = None
     #: Set everything up and report Flow's price, but do not submit.
     dry_run: bool = False
+    #: Download generated clip(s) once finished; False stops at stage='generated'.
+    download: bool = True
 
 
 def _unique(path: Path) -> Path:
@@ -126,6 +136,21 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _clip_ready_for_original_download(
+    rec: replies.VideoRecord | None, kind: str | None
+) -> bool:
+    """True when Flow metadata indicates a clip/image can be downloaded from its edit view."""
+    if rec is not None:
+        if rec.status in (replies.STATUS_QUEUED, replies.STATUS_RUNNING):
+            return False
+        if rec.status not in (None, replies.STATUS_DONE):
+            return False
+        if rec.status == replies.STATUS_DONE:
+            return True
+        return kind in ("image", "upload") or rec.size_bytes is not None
+    return kind in ("image", "upload")
 
 
 async def enforce_flow_budget(
@@ -197,24 +222,69 @@ class Studio:
         self.store.add_project(project_id, self.profile, None)
         self.store.set_setting(f"project.default.{self.profile}", project_id)
 
+    async def _flow_rpc(self, rpc_id: str, payload: Any, *, role: str = "") -> Any:
+        """Execute a signed-in Flow batchexecute RPC inside the persistent browser session."""
+        page = await self.session.page_for(FLOW_ROOT, role=role)
+        if not page.url.startswith(FLOW_ROOT):
+            await page.goto(FLOW_ROOT, wait_until="domcontentloaded")
+        info: dict[str, Any] = {}
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            info = await page.evaluate(SESSION_JS)
+            if info.get("csrf"):
+                break
+            await asyncio.sleep(0.25)
+        if not info.get("csrf"):
+            raise AuthRequired("Flow did not load a signed-in session; run `sw auth login`")
+        session = be.Session(info["sid"], info["build"], info["csrf"], info["locale"])
+        url = be.request_url(
+            rpc_id, session, source_path="/", request_id=random.randint(10_000, 99_999)
+        )
+        result = await page.evaluate(
+            FETCH_JS, [url, be.request_body(rpc_id, payload, session.csrf)]
+        )
+        status = int(result.get("status", 0) or 0)
+        if status in (401, 403):
+            raise AuthRequired(f"Flow rejected {rpc_id} with HTTP {status}; run `sw auth login`")
+        if status in (429, 503):
+            raise UnusualActivity(f"Flow rate-limited {rpc_id} (HTTP {status})")
+        if status != 200:
+            raise FlowError(f"Flow {rpc_id} failed with HTTP {status}")
+        try:
+            return be.parse_reply(result["text"], rpc_id)
+        except be.RpcError as exc:
+            if any(UNUSUAL in reason for reason in exc.reasons):
+                raise UnusualActivity(str(exc)) from exc
+            raise FlowError(str(exc)) from exc
+        except be.MissingReply as exc:
+            raise AuthRequired(
+                f"Flow returned an unreadable {rpc_id} reply; check sign-in via `sw auth login`"
+            ) from exc
+
+    async def flow_credits(self) -> dict[str, Any]:
+        """Read the current Flow credit balance live via ``nzlxg`` (0 credits)."""
+        await asyncio.to_thread(self._download_lock.acquire)
+        try:
+            reply = await self._flow_rpc("nzlxg", [], role="download")
+        finally:
+            self._download_lock.release()
+        balance = replies.nzlxg_credits(reply)
+        now = time.time()
+        self.store.set_setting(
+            f"flow.credits.{self.profile}",
+            json.dumps({"credits": balance, "at": now}),
+        )
+        return {
+            "profile": self.profile,
+            "credits": balance,
+            "source": "live",
+            "at": now,
+        }
+
     async def create_project(self, title: str | None = None) -> str:
         """Create a Flow project with the page's own project RPC (it carries no token)."""
         title = title or f"StudioWright {time.strftime('%Y-%m-%d %H:%M')}"
-        page = await self.session.page_for(FLOW_ROOT)
-        if not page.url.startswith(FLOW_ROOT):
-            await page.goto(FLOW_ROOT, wait_until="domcontentloaded")
-        info = await page.evaluate(SESSION_JS)
-        if not info["csrf"]:
-            raise FlowError("Flow did not load a signed-in session; run `sw auth login`")
-        session = be.Session(info["sid"], info["build"], info["csrf"], info["locale"])
-        payload = ["projects/*", [None, [title]], [None, 22]]
-        url = be.request_url(
-            "jHPbke", session, source_path="/", request_id=random.randint(10_000, 99_999)
-        )
-        result = await page.evaluate(
-            FETCH_JS, [url, be.request_body("jHPbke", payload, session.csrf)]
-        )
-        reply = be.parse_reply(result["text"], "jHPbke")
+        reply = await self._flow_rpc("jHPbke", ["projects/*", [None, [title]], [None, 22]])
         project_id = reply[0]
         if not is_uuid(project_id):
             raise FlowError("Flow did not return a project id")
@@ -372,12 +442,35 @@ class Studio:
                         target = _unique(out / f"{media_id}-{size}{saved.suffix}")
                         saved.rename(target)
                     else:
-                        found = await flow.edit_view_urls(media_id)
+                        info = await flow.edit_view_clip(media_id)
+                        found = info.get("urls") or {}
+                        rec = info.get("record")
+                        kind = info.get("kind") or ("video" if "video" in found else "image")
                         url = found.get("video") or found.get("image")
-                        if not url:
+                        expected_bytes = rec.size_bytes if rec else None
+                        if url:
+                            default = ".mp4" if "video" in found else ".jpg"
+                            target = await flow.download(
+                                url,
+                                out / f"{media_id}{default}",
+                                expected_bytes=expected_bytes if default == ".mp4" else None,
+                                media_id=media_id,
+                            )
+                        elif _clip_ready_for_original_download(rec, kind):
+                            dl_kind = "image" if kind in ("image", "upload") else "video"
+                            default = ".jpg" if dl_kind == "image" else ".mp4"
+                            saved = await flow.download_original(
+                                (rec.workflow_id if rec else None) or media_id,
+                                out,
+                                kind=dl_kind,
+                                expected_bytes=expected_bytes,
+                                back=False,
+                            )
+                            target = out / f"{media_id}{saved.suffix or default}"
+                            if saved != target:
+                                saved.replace(target)
+                        else:
                             raise FlowError(f"no downloadable file for {media_id} (yet)")
-                        default = ".mp4" if "video" in found else ".jpg"
-                        target = await flow.download(url, out / f"{media_id}{default}")
                     files.append(str(target))
                 except FlowError as exc:
                     # One medium's problem must not cost the others in a bulk download.
@@ -506,6 +599,10 @@ class Studio:
             detail += f" (screenshot: {shot})"
             if isinstance(exc, FlowError | PlaywrightError):
                 exc.args = (f"{exc.args[0] if exc.args else exc} (screenshot: {shot})",)
+        if isinstance(exc, FlowError):
+            exc.job_id = job_id
+            if shot is not None:
+                exc.screenshot = str(shot)
         self.store.update_job(job_id, status="failed", error=detail, finished=time.time())
 
     # --- generation -------------------------------------------------------------------
@@ -546,7 +643,7 @@ class Studio:
     async def _download_all(
         self,
         flow: FlowPage,
-        items: list[tuple[str, str, str | None]],
+        items: Sequence[tuple[str, str, str | None] | tuple[str, str, str | None, int | None]],
         out: Path,
         stem: str,
         default_suffix: str,
@@ -555,7 +652,9 @@ class Studio:
     ) -> list[str]:
         files = []
         upscaled = False
-        for number, (media_id, url, workflow_id) in enumerate(items, start=1):
+        for number, entry in enumerate(items, start=1):
+            media_id, url, workflow_id = entry[0], entry[1], entry[2]
+            expected_bytes = entry[3] if len(entry) > 3 else None
             saved = None
             if size:
                 try:
@@ -568,12 +667,29 @@ class Studio:
             if saved is not None:
                 target = _unique(out / f"{stem}-{number}-{size}{saved.suffix or default_suffix}")
                 saved.rename(target)
-            else:
+            elif url:
                 target = out / f"{stem}-{number}{default_suffix}"
-                await flow.download(url, target)
+                await flow.download(
+                    url,
+                    target,
+                    expected_bytes=expected_bytes if default_suffix == ".mp4" else None,
+                    media_id=media_id,
+                )
                 real_suffix = suffix_for(target.read_bytes()[:12], default_suffix)
                 if real_suffix != default_suffix:
                     target = target.rename(target.with_suffix(real_suffix))
+            else:
+                dl_kind = "image" if default_suffix == ".jpg" else "video"
+                original = await flow.download_original(
+                    workflow_id or media_id,
+                    out,
+                    kind=dl_kind,
+                    expected_bytes=expected_bytes,
+                    back=False,
+                )
+                real_suffix = suffix_for(original.read_bytes()[:12], default_suffix)
+                target = _unique(out / f"{stem}-{number}{real_suffix}")
+                original.replace(target)
             files.append(str(target))
             # The content hash lets a copy of this file (say, a chosen frame) be passed back
             # as a reference without uploading it again.
@@ -620,12 +736,15 @@ class Studio:
         started = time.time()
         self.store.update_job(job_id, status="running", started=started)
         try:
-            flow = await FlowPage.open(self.session, project_id)
-            media_ids = await self._media_ids(flow, request.refs)
-            await flow.reset()
-            await flow.apply_image_options(request.options)
-            for media_id in media_ids:
-                await flow.attach_reference(media_id)
+            with nothing_submitted():
+                flow = await FlowPage.open(self.session, project_id)
+                media_ids = await self._media_ids(flow, request.refs)
+                await flow.reset()
+                await flow.apply_image_options(request.options)
+                for media_id in media_ids:
+                    await flow.attach_reference(media_id)
+                if media_ids:
+                    await flow.verify_attachments(len(media_ids))
             results = await self._submit_guarded(
                 lambda: flow.generate_images(request.prompt, request.options.count)
             )
@@ -691,43 +810,50 @@ class Studio:
         started = time.time()
         self.store.update_job(job_id, status="running", started=started)
         try:
-            flow = await FlowPage.open(self.session, project_id)
-            # The price does not depend on the frames or references, so a dry run reads it
-            # without uploading any of them into the project.
-            frame_ids: list[str] = []
-            ref_ids: list[str] = []
-            if not request.dry_run:
-                frames = [ref for ref in (request.start, request.end) if ref]
-                frame_ids = await self._media_ids(flow, frames)
-                ref_ids = await self._media_ids(flow, request.refs)
-            await flow.reset()
-            if options.mode is VideoMode.FRAMES and frame_ids:
-                await flow.set_start_frame(frame_ids[0])
-            credits = await flow.apply_video_options(options)
-            if request.dry_run:
-                result = {
-                    "job_id": job_id,
-                    "project_id": project_id,
-                    "credits": credits,
-                    "submitted": False,
-                    "seconds": round(time.time() - started, 1),
-                }
-                self.store.update_job(job_id, status="dry-run", result=result, finished=time.time())
+            with nothing_submitted():
+                flow = await FlowPage.open(self.session, project_id)
+                # The price does not depend on frames or refs, so dry-run skips uploads.
+                frame_ids: list[str] = []
+                ref_ids: list[str] = []
+                if not request.dry_run:
+                    frames = [ref for ref in (request.start, request.end) if ref]
+                    frame_ids = await self._media_ids(flow, frames)
+                    ref_ids = await self._media_ids(flow, request.refs)
                 await flow.reset()
-                return result
-            credits = await enforce_flow_budget(flow, credits, request.max_credits)
-            attached_more = (options.mode is VideoMode.FRAMES and bool(request.end)) or (
-                options.mode is VideoMode.INGREDIENTS and bool(ref_ids)
-            )
-            if options.mode is VideoMode.FRAMES and request.end:
-                await flow.set_end_frame(frame_ids[-1])
-            if options.mode is VideoMode.INGREDIENTS:
-                for media_id in ref_ids:
-                    await flow.attach_reference(media_id)
-            if attached_more and request.max_credits is not None:
-                credits = await enforce_flow_budget(
-                    flow, await flow.read_credit_price(), request.max_credits
+                if options.mode is VideoMode.FRAMES and frame_ids:
+                    await flow.set_start_frame(frame_ids[0])
+                credits = await flow.apply_video_options(options)
+                if request.dry_run:
+                    result = {
+                        "job_id": job_id,
+                        "project_id": project_id,
+                        "credits": credits,
+                        "submitted": False,
+                        "seconds": round(time.time() - started, 1),
+                    }
+                    self.store.update_job(
+                        job_id, status="dry-run", result=result, finished=time.time()
+                    )
+                    await flow.reset()
+                    return result
+                credits = await enforce_flow_budget(flow, credits, request.max_credits)
+                attached_more = (options.mode is VideoMode.FRAMES and bool(request.end)) or (
+                    options.mode is VideoMode.INGREDIENTS and bool(ref_ids)
                 )
+                if options.mode is VideoMode.FRAMES and request.end:
+                    await flow.set_end_frame(frame_ids[-1])
+                if options.mode is VideoMode.INGREDIENTS:
+                    for media_id in ref_ids:
+                        await flow.attach_reference(media_id)
+                if attached_more and request.max_credits is not None:
+                    credits = await enforce_flow_budget(
+                        flow, await flow.read_credit_price(), request.max_credits
+                    )
+                expected_chips = (
+                    len(frame_ids) if options.mode is VideoMode.FRAMES else len(ref_ids)
+                )
+                if expected_chips:
+                    await flow.verify_attachments(expected_chips)
             clips = await self._submit_guarded(
                 lambda: flow.generate_video(
                     request.prompt, on_ids=lambda ids: self._progress(job_id, "submitted", ids)
@@ -736,21 +862,25 @@ class Studio:
             self._progress(job_id, "generated", [c.media_id for c in clips])
             stem = time.strftime("%Y%m%d-%H%M%S") + f"-video-{job_id[:6]}"
             notes: list[str] = []
-            files = await self._download_all(
-                flow,
-                [(c.media_id, c.url, c.workflow_id) for c in clips],
-                self._out_dir(request.out_dir),
-                stem,
-                ".mp4",
-                request.size,
-                notes,
-            )
+            files: list[str] = []
+            stage = "generated"
+            if request.download:
+                files = await self._download_all(
+                    flow,
+                    [(c.media_id, c.url, c.workflow_id, c.size_bytes) for c in clips],
+                    self._out_dir(request.out_dir),
+                    stem,
+                    ".mp4",
+                    request.size,
+                    notes,
+                )
+                stage = "delivered"
             result = {
                 "job_id": job_id,
                 "project_id": project_id,
                 "files": files,
                 "media_ids": [c.media_id for c in clips],
-                "stage": "delivered",
+                "stage": stage,
                 "credits": credits,
                 "credits_left": flow.credits_left,
                 "seconds": round(time.time() - started, 1),
@@ -772,6 +902,157 @@ class Studio:
             raise
         finally:
             self._lock.release()
+
+    async def reconcile_job(
+        self, job_id: str, out_dir: Path | None = None, size: str | None = None
+    ) -> dict[str, Any]:
+        """Reconcile an interrupted or un-downloaded job against Flow without resubmitting."""
+        job = self.store.job(job_id)
+        if job is None:
+            raise AssetNotFound(f"no job named {job_id!r}")
+        project_id = job["project_id"] or self.default_project()
+        if not project_id:
+            raise AssetNotFound(f"job {job_id!r} has no project_id")
+        result = json.loads(job["result"]) if job["result"] else {}
+        media_ids = list(result.get("media_ids") or [])
+        await asyncio.to_thread(self._download_lock.acquire)
+        try:
+            flow = await FlowPage.open(self.session, project_id, role="download")
+            if not media_ids:
+                items = await flow.list_media()
+                kind = "image" if job["kind"] == "image" else "video"
+                started = job["started"] or job["created"]
+                candidates = [
+                    {
+                        "media_id": item.media_id,
+                        "kind": item.kind,
+                        "title": item.title,
+                        "created": round(item.created) if item.created else None,
+                    }
+                    for item in items
+                    if item.kind == kind
+                    and (
+                        item.created is None
+                        or started is None
+                        or item.created >= started - CLOCK_SLACK_S
+                    )
+                ]
+                return {
+                    "job_id": job_id,
+                    "project_id": project_id,
+                    "status": job["status"],
+                    "media_ids": [],
+                    "candidates": candidates[:10],
+                    "ready": False,
+                    "reconciled": False,
+                }
+            clips_info = {mid: await flow.edit_view_clip(mid) for mid in media_ids}
+            failed_details: list[str] = []
+            error_code: int | None = None
+            error_message: str | None = None
+            pending = False
+            download_items: list[tuple[str, str, str | None, int | None]] = []
+            default_suffix = ".jpg" if job["kind"] == "image" else ".mp4"
+            media_key = "image" if job["kind"] == "image" else "video"
+            for mid in media_ids:
+                info = clips_info[mid]
+                rec = info.get("record")
+                urls = info.get("urls") or {}
+                kind = info.get("kind") or ("image" if job["kind"] == "image" else "video")
+                if rec is not None and rec.status not in (
+                    None,
+                    replies.STATUS_QUEUED,
+                    replies.STATUS_RUNNING,
+                    replies.STATUS_DONE,
+                ):
+                    error_code = rec.error_code
+                    error_message = rec.error_message
+                    failed_details.append(rec.failure_detail or f"status {rec.status}")
+                elif rec is not None and rec.status in (
+                    replies.STATUS_QUEUED,
+                    replies.STATUS_RUNNING,
+                ):
+                    pending = True
+                elif media_key in urls:
+                    download_items.append(
+                        (
+                            mid,
+                            urls[media_key],
+                            rec.workflow_id if rec else urls.get("workflow"),
+                            rec.size_bytes if rec else None,
+                        )
+                    )
+                elif _clip_ready_for_original_download(rec, kind):
+                    download_items.append(
+                        (
+                            mid,
+                            "",
+                            (rec.workflow_id if rec else None) or mid,
+                            rec.size_bytes if rec else None,
+                        )
+                    )
+                else:
+                    pending = True
+            if failed_details:
+                detail = "; ".join(failed_details)
+                self.store.update_job(
+                    job_id,
+                    status="failed",
+                    error=f"GenerationRefused: {detail}",
+                    finished=time.time(),
+                )
+                return {
+                    "job_id": job_id,
+                    "project_id": project_id,
+                    "status": "failed",
+                    "media_ids": media_ids,
+                    "ready": False,
+                    "reconciled": False,
+                    "error": detail,
+                    "error_code": error_code,
+                    "error_message": error_message,
+                }
+            if pending or len(download_items) != len(media_ids):
+                return {
+                    "job_id": job_id,
+                    "project_id": project_id,
+                    "status": "running",
+                    "media_ids": media_ids,
+                    "ready": False,
+                    "reconciled": False,
+                }
+            stem = time.strftime("%Y%m%d-%H%M%S") + f"-{job['kind']}-{job_id[:6]}"
+            notes: list[str] = []
+            files = await self._download_all(
+                flow,
+                download_items,
+                self._out_dir(out_dir),
+                stem,
+                default_suffix,
+                size,
+                notes,
+            )
+            await flow.page.goto(flow.url, wait_until="domcontentloaded")
+            updated = {
+                **result,
+                "stage": "delivered",
+                "files": files,
+                "media_ids": media_ids,
+                **({"notes": notes} if notes else {}),
+            }
+            self.store.update_job(
+                job_id, status="done", result=updated, error=None, finished=time.time()
+            )
+            return {
+                **updated,
+                "job_id": job_id,
+                "project_id": project_id,
+                "status": "done",
+                "ready": True,
+                "reconciled": True,
+            }
+        finally:
+            self._download_lock.release()
 
     # --- Flow Music -------------------------------------------------------------------
     async def _music_job(

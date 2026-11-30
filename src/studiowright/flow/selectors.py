@@ -16,10 +16,18 @@ def icon(name: str) -> str:
 READY = ".settings-trigger-button"
 #: Newer Flow accounts (seen 15 Oct 2026) open projects in "agent" mode: a side chat panel and an
 #: "Agent" chip in the prompt box. The classic settings button appears once both are off.
-AGENT_PANEL_CLOSE = f"flow-agent-panel button.header-action{icon('close')}"
-AGENT_CHIP_ON = "button.agent-mode-chip.agent-mode-chip-checked"
+AGENT_PANEL_CLOSE = ", ".join(
+    f"flow-agent-panel button:not(flow-creative-agent-prompt-box button){icon(ligature)}"
+    for ligature in ("right_panel_close", "close")
+)
+AGENT_CHIP_ON = (
+    "button.agent-mode-chip[aria-pressed='true'], "
+    "button.agent-mode-chip.agent-mode-chip-checked, "
+    "flow-agent-mode-switch button.switch[aria-pressed='true']"
+)
 OVERLAY = ".cdk-overlay-pane"
 SETTINGS_PANE = f"{OVERLAY}:has([role='radiogroup'])"
+VISIBLE_SETTINGS_OVERLAY = f"{OVERLAY}:visible:has([role='radiogroup'], [role='menuitem'])"
 RADIO = "[role='radio']"
 MENU_ITEM = "[role='menuitem']"
 MODEL_MENU_BUTTON = f"button{icon('arrow_drop_down')}"
@@ -65,6 +73,7 @@ EDIT_DOWNLOAD = f"button{icon('download')}"
 EDIT_TITLE = "input.editable-text-input"
 
 COOKIE_REJECT = "button.glue-cookie-notification-bar__reject"
+COOKIE_ACCEPT = "button.glue-cookie-notification-bar__accept"
 DIALOG_CLOSE = f"[role='dialog'] button{icon('close')}"
 CREDITS_WARNING = "button.prompt-warning-button"
 

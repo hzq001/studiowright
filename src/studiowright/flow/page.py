@@ -24,6 +24,20 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from studiowright.browser import ChromeSession, DownloadCatcher, ensure_rendering
+from studiowright.errors import (
+    AssetNotFound,
+    AuthRequired,
+    CreditCapExceeded,
+    DownloadIntegrityError,
+    FlowError,
+    GenerationRefused,
+    InsufficientCredits,
+    PartialUpload,
+    SubmitTimeout,
+    UiDriftError,
+    UnusualActivity,
+    UpscaleRefused,
+)
 from studiowright.flow import batchexecute as be
 from studiowright.flow import replies
 from studiowright.flow import selectors as s
@@ -44,38 +58,20 @@ VIDEO_STATUS_RPCS = ("jwpduf", "as29s")
 UNUSUAL = "UNUSUAL_ACTIVITY"
 
 
-class FlowError(RuntimeError):
-    """Flow did not do what was asked."""
-
-
-class UnusualActivity(FlowError):
-    """Flow refused with an unusual-activity error; the profile must cool down."""
-
-
-class GenerationRefused(FlowError):
-    """Flow refused the generation, e.g. for its content policy."""
-
-
-class UpscaleRefused(FlowError):
-    """Flow refused to upscale a download; ``unusual`` when it was an unusual-activity
-    refusal, after which upscales must pause."""
-
-    def __init__(self, message: str, unusual: bool) -> None:
-        super().__init__(message)
-        self.unusual = unusual
-
-
-class PartialUpload(FlowError):
-    """Some files of an upload finished and some did not; ``results`` are the finished ones,
-    so they can be recorded and not uploaded again."""
-
-    def __init__(self, message: str, results: list[replies.UploadResult]) -> None:
-        super().__init__(message)
-        self.results = results
-
-
-class AssetNotFound(FlowError):
-    """The media id is not on this project's grid."""
+__all__ = [
+    "AssetNotFound",
+    "AuthRequired",
+    "CreditCapExceeded",
+    "DownloadIntegrityError",
+    "FlowError",
+    "GenerationRefused",
+    "InsufficientCredits",
+    "PartialUpload",
+    "SubmitTimeout",
+    "UiDriftError",
+    "UnusualActivity",
+    "UpscaleRefused",
+]
 
 
 @dataclass(frozen=True)
@@ -84,8 +80,16 @@ class VideoClip:
     url: str
     poster_url: str | None
     workflow_id: str | None = None
+    size_bytes: int | None = None
 
 
+#: Move the caret reliably to the end of Flow's contenteditable composer across OSes.
+CARET_TO_END_JS = (
+    "(sel) => { const ce = document.querySelector(sel); if (!ce) return; "
+    "ce.focus(); const r = document.createRange(); r.selectNodeContents(ce); "
+    "r.collapse(false); const s = window.getSelection(); "
+    "s.removeAllRanges(); s.addRange(r); }"
+)
 #: How long Flow may upscale before the sized download begins.
 UPSCALE_START_S = 420
 #: The RPC behind a sized (upscaled) download.
@@ -380,11 +384,16 @@ class FlowPage:
             await self.page.wait_for_timeout(500)
 
     async def clear_blockers(self) -> None:
-        for selector in (s.COOKIE_REJECT, s.DIALOG_CLOSE):
+        for selector in (s.COOKIE_REJECT, s.COOKIE_ACCEPT):
             button = self.page.locator(selector).first
             if await button.count() and await button.is_visible():
                 await button.click()
                 await self.page.wait_for_timeout(300)
+                break
+        dialog = self.page.locator(s.DIALOG_CLOSE).first
+        if await dialog.count() and await dialog.is_visible():
+            await dialog.click()
+            await self.page.wait_for_timeout(300)
 
     async def reload(self) -> None:
         await self.page.goto(self.url, wait_until="domcontentloaded")
@@ -461,6 +470,12 @@ class FlowPage:
         except Exception as exc:
             await self.page.keyboard.press("Escape")
             raise FlowError(f"the model {label!r} is not offered on this account") from exc
+        match_count = await item.count()
+        if match_count > 1:
+            await self.page.keyboard.press("Escape")
+            raise UiDriftError(
+                f"model menu for {label!r} matched {match_count} entries; refusing to guess"
+            )
         await item.first.click()
         await self.page.wait_for_timeout(200)
 
@@ -491,6 +506,25 @@ class FlowPage:
                 raise FlowError(f"Flow offers no {seconds} s clip; the slider stops at {now} s")
         raise FlowError(f"could not set the clip length to {seconds} s")
 
+    async def close_settings_pane(self, *, strict: bool = True, max_escapes: int = 2) -> None:
+        """Dismiss visible settings/menu overlays and fail on stuck UI when strict."""
+        locator = getattr(self.page, "locator", None)
+        if not callable(locator):
+            await self.page.keyboard.press("Escape")
+            await self.page.wait_for_timeout(200)
+            return
+        overlays = self.page.locator(s.VISIBLE_SETTINGS_OVERLAY)
+        for _ in range(max_escapes):
+            if not await overlays.count():
+                return
+            await self.page.keyboard.press("Escape")
+            await self.page.wait_for_timeout(200)
+        remaining = await overlays.count()
+        if remaining and strict:
+            raise UiDriftError(
+                f"{remaining} settings/menu overlay(s) stayed open after {max_escapes} Escape(s)"
+            )
+
     async def apply_image_options(self, options: ImageOptions) -> None:
         lines = await self.chip_lines()
         if (
@@ -505,8 +539,7 @@ class FlowPage:
         await self._model(pane, options.model.label)
         await self._radio(pane, icon=options.aspect.icon)
         await self._radio(pane, text=count_pattern(options.count))
-        await self.page.keyboard.press("Escape")
-        await self.page.wait_for_timeout(250)
+        await self.close_settings_pane(strict=True)
 
     async def read_credit_price(
         self, pane: Locator | None = None, *, settle_s: float = 1.5
@@ -539,8 +572,7 @@ class FlowPage:
         finally:
             if opened:
                 with contextlib.suppress(PlaywrightError):
-                    await self.page.keyboard.press("Escape")
-                    await self.page.wait_for_timeout(200)
+                    await self.close_settings_pane(strict=False)
 
     async def apply_video_options(self, options: VideoOptions) -> int | None:
         """Set every video option; returns the credit price the pane shows, if readable."""
@@ -556,8 +588,7 @@ class FlowPage:
         await self._radio(pane, text=count_pattern(options.count))
         await self.page.wait_for_timeout(200)
         price = await self.read_credit_price(pane)
-        await self.page.keyboard.press("Escape")
-        await self.page.wait_for_timeout(250)
+        await self.close_settings_pane(strict=True)
         return price
 
     # --- media ------------------------------------------------------------------------
@@ -755,19 +786,30 @@ class FlowPage:
         await self.page.locator(s.PICKER_ADD).first.click()
         await self._wait_attachments(before + 1)
 
+    async def verify_attachments(self, expected: int) -> None:
+        """Ensure the expected number of bound/mention chips are present before submit."""
+        actual = await self.attachments()
+        if actual != expected:
+            raise UiDriftError(
+                f"expected {expected} attachment(s) on the prompt box, found {actual}; "
+                "nothing was submitted"
+            )
+
     # --- generate ---------------------------------------------------------------------
     async def _type_and_submit(self, prompt: str) -> None:
         composer = self.page.locator(s.COMPOSER).first
         await composer.click()
-        await self.page.keyboard.press("Control+End")
+        await self.page.evaluate(CARET_TO_END_JS, s.COMPOSER)
         await self.page.keyboard.insert_text(prompt)
         submit = self.page.locator(s.SUBMIT).first
         deadline = time.monotonic() + 5
         while await submit.is_disabled():
             if await self.page.locator(s.CREDITS_WARNING).count():
-                raise FlowError("Flow reports there are not enough credits for this generation")
+                raise InsufficientCredits(
+                    "Flow reports there are not enough credits for this generation"
+                )
             if time.monotonic() > deadline:
-                raise FlowError("the generate button stayed disabled")
+                raise UiDriftError("the generate button stayed disabled")
             await asyncio.sleep(0.05)
         await submit.click()
 
@@ -937,6 +979,7 @@ class FlowPage:
                             urls[i]["video"],
                             urls[i].get("image"),
                             records[i].workflow_id if i in records else urls[i].get("workflow"),
+                            records[i].size_bytes if i in records else None,
                         )
                         for i in sorted(new_ids)
                     ]
@@ -959,13 +1002,18 @@ class FlowPage:
                     reasons: list[str] = []
                     with contextlib.suppress(Exception):
                         reasons = await self.page.evaluate(FAILED_TILES_JS)
-                    reason = f": {reasons[0]}" if reasons else ""
+                    detail = reasons[0] if reasons else failed[0].failure_detail
+                    reason = f": {detail}" if detail else ""
                     raise GenerationRefused(
-                        f"Flow reported the clip failed (status {failed[0].status}){reason}"
+                        f"Flow reported the clip failed (status {failed[0].status}){reason}",
+                        media_ids=sorted(new_ids),
                     )
         pending = " ".join(sorted(new_ids))
         hint = f"; it may still finish: sw download {pending}" if pending else ""
-        raise FlowError(f"the clip was not ready within {timeout_s:.0f} s{hint}")
+        raise SubmitTimeout(
+            f"the clip was not ready within {timeout_s:.0f} s{hint}",
+            media_ids=sorted(new_ids),
+        )
 
     async def fresh_media_urls(self) -> dict[str, dict[str, str]]:
         """Signed URLs for every medium in the project, keyed by media id.
@@ -1000,10 +1048,13 @@ class FlowPage:
         await self.ready()
         return urls
 
-    async def edit_view_urls(self, media_id: str) -> dict[str, str]:
-        """Fresh signed URLs of one medium, from its own edit view (no grid needed)."""
+    async def edit_view_clip(self, media_id: str) -> dict[str, Any]:
+        """Fresh signed URLs, status record, and media kind from the edit view."""
         found: dict[str, str] = {}
-        async with ReplyWatch(self.page, ["as29s"]) as watch:
+        record: replies.VideoRecord | None = None
+        zzl_record: replies.VideoRecord | None = None
+        kind: str | None = None
+        async with ReplyWatch(self.page, ["as29s", LIST_RPC]) as watch:
             await self.page.goto(f"{self.url}/edit/{media_id}", wait_until="domcontentloaded")
             started = last = time.monotonic()
             while time.monotonic() - started < 20:
@@ -1017,7 +1068,22 @@ class FlowPage:
             except (be.RpcError, be.MissingReply):
                 continue
             found.update(replies.media_urls(payload).get(media_id, {}))
-        return found
+            if rpc_id == LIST_RPC:
+                for item in replies.project_media(payload, self.project_id):
+                    if item.media_id == media_id:
+                        kind = item.kind
+                        break
+            for candidate in replies.video_records(payload, self.project_id):
+                if candidate.media_id == media_id:
+                    if rpc_id == "as29s":
+                        record = candidate
+                    elif zzl_record is None:
+                        zzl_record = candidate
+        return {"urls": found, "record": record or zzl_record, "kind": kind}
+
+    async def edit_view_urls(self, media_id: str) -> dict[str, str]:
+        """Fresh signed URLs of one medium, from its own edit view (no grid needed)."""
+        return (await self.edit_view_clip(media_id))["urls"]
 
     async def rename(self, media_id: str, title: str) -> None:
         """Set one medium's display name through its edit view's title field.
@@ -1111,14 +1177,129 @@ class FlowPage:
                 await self.page.goto(self.url, wait_until="domcontentloaded")
                 await self.ready()
 
-    async def download(self, url: str, target: Path) -> Path:
+    async def download_original(
+        self,
+        item_id: str,
+        folder: Path,
+        *,
+        kind: str = "video",
+        expected_bytes: int | None = None,
+        timeout_s: float = 120,
+        back: bool = False,
+    ) -> Path:
+        """Download the un-upscaled original file via the edit view download menu."""
+        candidates = ("720p", "360p") if kind == "video" else ("1K",)
+        last_error: FlowError | None = None
+        saved: Path | None = None
+        for size in candidates:
+            try:
+                saved = await self.download_size(
+                    item_id, size, folder, timeout_s=timeout_s, back=back
+                )
+                break
+            except FlowError as exc:
+                if "is not offered" not in str(exc):
+                    raise
+                last_error = exc
+        if saved is None:
+            raise last_error or FlowError(f"no original download size offered for {item_id}")
+        verify_media_file(
+            saved,
+            expected_bytes=expected_bytes,
+            expect_mp4=(kind == "video"),
+            media_id=item_id,
+        )
+        return saved
+
+    async def download(
+        self,
+        url: str,
+        target: Path,
+        *,
+        expected_bytes: int | None = None,
+        media_id: str | None = None,
+    ) -> Path:
         response = await self.page.context.request.get(url)
         if response.status != 200:
-            raise FlowError(f"download failed with HTTP {response.status}")
+            raise DownloadIntegrityError(
+                f"download failed with HTTP {response.status}",
+                media_id=media_id,
+            )
         body = await response.body()
+        verify_media_bytes(
+            body,
+            target.name,
+            expected_bytes=expected_bytes,
+            expect_mp4=(target.suffix.lower() == ".mp4"),
+            media_id=media_id,
+        )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(body)
         return target
+
+
+def verify_media_bytes(
+    body: bytes,
+    name: str,
+    *,
+    expected_bytes: int | None = None,
+    expect_mp4: bool = False,
+    media_id: str | None = None,
+) -> None:
+    """Validate downloaded media bytes against empty payload, byte count, and MP4 header."""
+    if not body:
+        raise DownloadIntegrityError(
+            "downloaded media was empty (0 bytes)",
+            expected_bytes=expected_bytes,
+            actual_bytes=0,
+            media_id=media_id,
+        )
+    if expected_bytes is not None and len(body) != expected_bytes:
+        raise DownloadIntegrityError(
+            f"downloaded size mismatch for {name}: expected {expected_bytes} bytes, "
+            f"got {len(body)}",
+            expected_bytes=expected_bytes,
+            actual_bytes=len(body),
+            media_id=media_id,
+        )
+    if expect_mp4:
+        head = body[:64].lstrip().lower()
+        is_bad_header = (
+            head.startswith((b"<html", b"<!doc", b"<?xml", b"{"))
+            or body[:2] == b"\xff\xd8"
+            or body[:4] == b"\x89PNG"
+            or len(body) < 8
+            or body[4:8] != b"ftyp"
+        )
+        if is_bad_header:
+            raise DownloadIntegrityError(
+                f"downloaded content for {name} is not a valid MP4",
+                expected_bytes=expected_bytes,
+                actual_bytes=len(body),
+                media_id=media_id,
+            )
+
+
+def verify_media_file(
+    path: Path,
+    *,
+    expected_bytes: int | None = None,
+    expect_mp4: bool = False,
+    media_id: str | None = None,
+) -> None:
+    """Validate a downloaded file on disk; delete corrupt file before raising."""
+    body = path.read_bytes()
+    try:
+        verify_media_bytes(
+            body,
+            path.name,
+            expected_bytes=expected_bytes,
+            expect_mp4=expect_mp4,
+            media_id=media_id,
+        )
+    except DownloadIntegrityError:
+        path.unlink(missing_ok=True)
+        raise
 
 
 _CREDIT_INT = re.compile(r"(?<!\d)\d+(?!\d)")
@@ -1146,14 +1327,18 @@ def enforce_credit_cap(credits: int | None, max_credits: int | None) -> int | No
     if max_credits is None:
         return credits
     if credits is None:
-        raise FlowError(
+        raise CreditCapExceeded(
             f"Flow's credit price could not be read; refusing to submit with "
-            f"--max-credits {max_credits}; nothing was submitted"
+            f"--max-credits {max_credits}; nothing was submitted",
+            quoted=None,
+            max_credits=max_credits,
         )
     if credits > max_credits:
-        raise FlowError(
+        raise CreditCapExceeded(
             f"Flow prices this clip at {credits} credits, above the limit of "
-            f"{max_credits}; nothing was submitted"
+            f"{max_credits}; nothing was submitted",
+            quoted=credits,
+            max_credits=max_credits,
         )
     return credits
 

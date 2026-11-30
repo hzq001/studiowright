@@ -221,14 +221,19 @@ async def check_project_page(doctor: Doctor, flow: FlowPage) -> None:
         if media_id is None:
             return WARN, "no image in the project; the edit view was not checked"
         try:
-            urls = await flow.edit_view_urls(media_id)
+            info = await flow.edit_view_clip(media_id)
+            urls = info.get("urls") or {}
+            rec = info.get("record")
             await need(s.EDIT_DOWNLOAD, "the edit view's download button", 15)
             await need(s.EDIT_TITLE, "the edit view's title field")
         finally:
             await flow.reload()
-        if "image" not in urls:
-            raise FlowError("the edit view's replies carried no signed image URL")
-        return "download button, title field and a signed URL"
+        if "image" in urls:
+            return "download button, title field and a signed URL"
+        if rec is not None:
+            size_note = f", size_bytes={rec.size_bytes}" if rec.size_bytes is not None else ""
+            return f"download button, title field and Zzl0ze record (lazy as29s{size_note})"
+        raise FlowError("the edit view's replies carried no signed image URL or metadata record")
 
     async def step(name: str, probe: Probe) -> None:
         if not await doctor.run(name, probe):

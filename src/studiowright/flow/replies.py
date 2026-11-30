@@ -55,6 +55,16 @@ class ImageResult:
     recovered: bool = False
 
 
+def nzlxg_credits(payload: Any) -> int:
+    """Parse Flow's ``nzlxg`` balance RPC reply, refusing malformed shapes."""
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("unexpected nzlxg reply shape: expected non-empty list")
+    value = payload[0]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("unexpected nzlxg reply shape: [0] must be a non-negative integer")
+    return value
+
+
 def credit_balance(payload: Any) -> int | None:
     """The credit balance a video submit reply reports after charging:
     ``[null, <balance>, [[media, …]], [[record]]]``. None for any other shape."""
@@ -149,6 +159,15 @@ class VideoRecord:
     status: int | None
     video_url: str | None
     poster_url: str | None
+    size_bytes: int | None = None
+    error_code: int | None = None
+    error_message: str | None = None
+
+    @property
+    def failure_detail(self) -> str | None:
+        if self.error_code is not None and self.error_message:
+            return f"Flow error {self.error_code}: {self.error_message}"
+        return self.error_message
 
 
 def video_records(payload: Any, project_id: str | None = None) -> list[VideoRecord]:
@@ -170,12 +189,38 @@ def video_records(payload: Any, project_id: str | None = None) -> list[VideoReco
         if project_id and node[1] != project_id:
             continue
         status = None
+        error_code = None
+        error_message = None
+        size_bytes = None
         details = node[5] if isinstance(node[5], list) else []
         if len(details) > 8 and isinstance(details[8], list) and details[8]:
-            status = details[8][0] if isinstance(details[8][0], int) else None
+            raw_status = details[8][0]
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                status = raw_status
+            if (
+                len(details[8]) >= 2
+                and isinstance(details[8][1], list)
+                and len(details[8][1]) >= 2
+            ):
+                raw_code, raw_msg = details[8][1][0], details[8][1][1]
+                if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                    error_code = raw_code
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    error_message = raw_msg.strip()
+        if len(details) > 13 and isinstance(details[13], int) and not isinstance(details[13], bool):
+            size_bytes = details[13] if details[13] > 0 else None
         video_url = next((s for s in strings(node) if s.startswith(VIDEO_URL_PREFIX)), None)
         poster_url = next((s for s in strings(node) if s.startswith(IMAGE_URL_PREFIX)), None)
-        found[node[0]] = VideoRecord(node[2], node[0], status, video_url, poster_url)
+        found[node[0]] = VideoRecord(
+            node[2],
+            node[0],
+            status,
+            video_url,
+            poster_url,
+            size_bytes,
+            error_code,
+            error_message,
+        )
     return list(found.values())
 
 

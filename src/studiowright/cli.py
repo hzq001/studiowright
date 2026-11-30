@@ -17,6 +17,7 @@ import click
 from playwright.async_api import Error as PlaywrightError
 
 from studiowright import __version__, chrome, paths
+from studiowright.errors import error_payload, exit_code_for
 from studiowright.flow.options import (
     COUNTS,
     RESOLUTIONS,
@@ -46,20 +47,42 @@ VIDEO_MODELS = [m.value for m in VideoModel]
 ASPECTS = [a.value for a in Aspect]
 
 
-def _run(make: Callable[[Studio], Awaitable[Any]], profile: str) -> Any:
+def _run(
+    make: Callable[[Studio], Awaitable[Any]],
+    profile: str,
+    *,
+    as_json: bool = False,
+) -> Any:
     async def main() -> Any:
         async with Studio(profile) as studio:
             return await make(studio)
 
     try:
         return asyncio.run(main())
-    except (FlowError, CoolingDown, OptionError, FileNotFoundError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    except chrome.ChromeError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except PlaywrightError as exc:
-        first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-        raise click.ClickException(f"browser step failed: {first_line}") from exc
+    except (
+        FlowError,
+        CoolingDown,
+        OptionError,
+        FileNotFoundError,
+        ValueError,
+        chrome.ChromeError,
+        PlaywrightError,
+    ) as exc:
+        if isinstance(exc, PlaywrightError):
+            first_line = (
+                str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+            )
+            exc = FlowError(
+                f"browser step failed: {first_line}",
+                exit_code=23,
+                charged="maybe",
+                next_action="retry",
+            )
+        payload = error_payload(exc)
+        if as_json:
+            click.echo(json.dumps(payload, ensure_ascii=False, indent=1))
+        click.echo(f"Error: {payload['error']['message']}", err=True)
+        raise SystemExit(exit_code_for(exc)) from exc
 
 
 def _emit(result: dict[str, Any], as_json: bool) -> None:
@@ -294,7 +317,9 @@ def project_list(obj: dict[str, str]) -> None:
 @click.pass_obj
 def upload(obj: dict[str, str], files: tuple[str, ...], project: str | None, as_json: bool) -> None:
     """Upload images to a project once; later jobs reuse them by content."""
-    result = _run(lambda studio: studio.upload(list(files), project), obj["profile"])
+    result = _run(
+        lambda studio: studio.upload(list(files), project), obj["profile"], as_json=as_json
+    )
     if as_json:
         click.echo(json.dumps(result, indent=1))
     else:
@@ -346,7 +371,7 @@ def image(
     except OptionError as exc:
         raise click.BadParameter(str(exc)) from exc
     request = ImageRequest(prompt, options, refs, project, out, size)
-    _emit(_run(lambda studio: studio.image(request), obj["profile"]), as_json)
+    _emit(_run(lambda studio: studio.image(request), obj["profile"], as_json=as_json), as_json)
 
 
 @main.command()
@@ -395,6 +420,11 @@ def image(
 )
 @click.option("--max-credits", type=int, help="Do not submit if Flow's stated price is higher.")
 @click.option("--dry-run", is_flag=True, help="Show Flow's credit price; submit nothing.")
+@click.option(
+    "--no-download",
+    is_flag=True,
+    help="Generate and wait on Flow without downloading locally.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Print JSON.")
 @click.pass_obj
 def video(
@@ -414,6 +444,7 @@ def video(
     size: str | None,
     max_credits: int | None,
     dry_run: bool,
+    no_download: bool,
     as_json: bool,
 ) -> None:
     """Generate a video clip from PROMPT."""
@@ -428,9 +459,19 @@ def video(
     except OptionError as exc:
         raise click.BadParameter(str(exc)) from exc
     request = VideoRequest(
-        prompt, options, start, end, refs, project, out, size, max_credits, dry_run
+        prompt,
+        options,
+        start,
+        end,
+        refs,
+        project,
+        out,
+        size,
+        max_credits,
+        dry_run,
+        download=not no_download,
     )
-    result = _run(lambda studio: studio.video(request), obj["profile"])
+    result = _run(lambda studio: studio.video(request), obj["profile"], as_json=as_json)
     if dry_run and not as_json:
         click.echo(f"Flow's price: {result.get('credits')} credits (nothing was submitted)")
         return
@@ -457,7 +498,9 @@ def download(
 ) -> None:
     """Download existing images or clips by media id, without generating anything."""
     result = _run(
-        lambda studio: studio.download(list(media_ids), project, out, size), obj["profile"]
+        lambda studio: studio.download(list(media_ids), project, out, size),
+        obj["profile"],
+        as_json=as_json,
     )
     _emit(result, as_json)
     if result.get("errors") and not as_json:
@@ -645,7 +688,9 @@ def music_create(
             cover_prompt=cover_prompt,
         )
     )
-    _emit_music(_run(lambda studio: studio.music(request), obj["profile"]), as_json)
+    _emit_music(
+        _run(lambda studio: studio.music(request), obj["profile"], as_json=as_json), as_json
+    )
 
 
 def _edit(
@@ -681,7 +726,9 @@ def _edit(
             cover_prompt=cover_prompt,
         )
     )
-    _emit_music(_run(lambda studio: studio.music_edit(request), obj["profile"]), as_json)
+    _emit_music(
+        _run(lambda studio: studio.music_edit(request), obj["profile"], as_json=as_json), as_json
+    )
 
 
 @music.command("extend")
@@ -743,7 +790,12 @@ def music_variation(
     """New takes of SONG with the same prompt and lyrics."""
     fmt = AudioFormat(audio_format)
     _emit_music(
-        _run(lambda studio: studio.music_variation(song, fmt, out), obj["profile"]), as_json
+        _run(
+            lambda studio: studio.music_variation(song, fmt, out),
+            obj["profile"],
+            as_json=as_json,
+        ),
+        as_json,
     )
 
 
@@ -765,7 +817,11 @@ def music_trim(
     """Cut SONG to --start/--end; the cut is saved as a new song."""
     fmt = AudioFormat(audio_format)
     _emit_music(
-        _run(lambda studio: studio.music_trim(song, start, end, fmt, out), obj["profile"]),
+        _run(
+            lambda studio: studio.music_trim(song, start, end, fmt, out),
+            obj["profile"],
+            as_json=as_json,
+        ),
         as_json,
     )
 
@@ -779,7 +835,10 @@ def music_stems(
 ) -> None:
     """Split SONG into drums, bass, vocals and other, and save each stem."""
     fmt = AudioFormat(audio_format)
-    _emit_music(_run(lambda studio: studio.music_stems(song, fmt, out), obj["profile"]), as_json)
+    _emit_music(
+        _run(lambda studio: studio.music_stems(song, fmt, out), obj["profile"], as_json=as_json),
+        as_json,
+    )
 
 
 @music.command("video")
@@ -798,7 +857,10 @@ def music_video(
 ) -> None:
     """Save SONG as a vertical MP4 that plays it over its cover art."""
     chosen = VideoTemplate(template)
-    _emit_music(_run(lambda studio: studio.music_video(song, chosen, out), obj["profile"]), as_json)
+    _emit_music(
+        _run(lambda studio: studio.music_video(song, chosen, out), obj["profile"], as_json=as_json),
+        as_json,
+    )
 
 
 @music.command("download")
@@ -811,7 +873,11 @@ def music_download(
     """Save existing SONGS as WAV, M4A or MP3."""
     fmt = AudioFormat(audio_format)
     _emit_music(
-        _run(lambda studio: studio.music_download(list(songs), fmt, out), obj["profile"]),
+        _run(
+            lambda studio: studio.music_download(list(songs), fmt, out),
+            obj["profile"],
+            as_json=as_json,
+        ),
         as_json,
     )
 
@@ -822,7 +888,7 @@ def music_download(
 @click.pass_obj
 def music_list(obj: dict[str, str], limit: int, as_json: bool) -> None:
     """The newest songs in the account, and the credit balance."""
-    result = _run(lambda studio: studio.music_library(limit), obj["profile"])
+    result = _run(lambda studio: studio.music_library(limit), obj["profile"], as_json=as_json)
     if as_json:
         click.echo(json.dumps(result, ensure_ascii=False, indent=1))
         return
@@ -891,7 +957,9 @@ def music_chat(
             timeout_s=timeout,
         )
     )
-    _emit_music(_run(lambda studio: studio.music_chat(request), obj["profile"]), as_json)
+    _emit_music(
+        _run(lambda studio: studio.music_chat(request), obj["profile"], as_json=as_json), as_json
+    )
 
 
 @music.command("upload")
@@ -910,21 +978,42 @@ def music_upload(obj: dict[str, str], file: Path, confirm_rights: bool, as_json:
         _run(
             lambda studio: studio.music_upload(file, confirm_rights=confirm_rights),
             obj["profile"],
+            as_json=as_json,
         ),
         as_json,
     )
 
 
 # --- state --------------------------------------------------------------------------------
-@main.command()
-@click.option("--limit", default=15, show_default=True)
-@click.pass_obj
-def jobs(obj: dict[str, str], limit: int) -> None:
-    """Recent jobs."""
-    for row in Store().recent_jobs(obj["profile"], limit):
+def _job_records(profile: str, limit: int) -> list[dict[str, Any]]:
+    rows = Store().recent_jobs(profile, limit)
+    return [
+        {
+            "id": row["id"],
+            "created": row["created"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "project_id": row["project_id"],
+            "started": row["started"],
+            "finished": row["finished"],
+            "error": row["error"],
+            "result": json.loads(row["result"]) if row["result"] else None,
+        }
+        for row in rows
+    ]
+
+
+def _echo_jobs(profile: str, limit: int, as_json: bool) -> None:
+    records = _job_records(profile, limit)
+    if as_json:
+        click.echo(json.dumps(records, ensure_ascii=False, indent=1))
+        return
+    for row in records:
         when = time.strftime("%m-%d %H:%M", time.localtime(row["created"]))
         took = (
-            f"{row['finished'] - row['started']:.0f}s" if row["finished"] and row["started"] else ""
+            f"{row['finished'] - row['started']:.0f}s"
+            if row["finished"] and row["started"]
+            else ""
         )
         detail = row["error"] or ""
         click.echo(
@@ -932,19 +1021,229 @@ def jobs(obj: dict[str, str], limit: int) -> None:
         )
 
 
-@main.command()
+@main.group(invoke_without_command=True)
+@click.option("--limit", default=15, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
+@click.pass_context
+def jobs(ctx: click.Context, limit: int, as_json: bool) -> None:
+    """Recent jobs, and remote reconciliation (`sw jobs reconcile JOB_ID`)."""
+    if ctx.invoked_subcommand is None:
+        _echo_jobs(ctx.obj["profile"], limit, as_json)
+
+
+@jobs.command("list")
+@click.option("--limit", default=15, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
 @click.pass_obj
-def credits(obj: dict[str, str]) -> None:
-    """Credit balances: Flow (as of the last video) and Flow Music (live)."""
-    seen = Store().get_setting(f"flow.credits.{obj['profile']}")
-    if seen:
-        flow = json.loads(seen)
-        when = time.strftime("%m-%d %H:%M", time.localtime(flow["at"]))
-        click.echo(f"Flow: {flow['credits']} credits (after the video at {when})")
+def jobs_list(obj: dict[str, str], limit: int, as_json: bool) -> None:
+    """List recent jobs for this profile."""
+    _echo_jobs(obj["profile"], limit, as_json)
+
+
+@jobs.command("reconcile")
+@click.argument("job_id")
+@click.option("--out", type=click.Path(file_okay=False, path_type=Path), help="Output folder.")
+@click.option(
+    "--size",
+    help="Download size as Flow labels it, e.g. 2K (image) or 1080p (video); default original.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
+@click.pass_obj
+def jobs_reconcile(
+    obj: dict[str, str], job_id: str, out: Path | None, size: str | None, as_json: bool
+) -> None:
+    """Reconcile an interrupted or un-downloaded job against Flow without resubmitting."""
+    result = _run(
+        lambda studio: studio.reconcile_job(job_id, out, size),
+        obj["profile"],
+        as_json=as_json,
+    )
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=1))
+        return
+    click.echo(f"{result['job_id']}  status={result['status']}  ready={result.get('ready')}")
+    for path in result.get("files") or []:
+        click.echo(path)
+    for cand in result.get("candidates") or []:
+        click.echo(
+            f"candidate: {cand['media_id']}  {cand['kind']}  {cand.get('title') or ''}",
+            err=True,
+        )
+    if result.get("error"):
+        click.echo(f"error: {result['error']}", err=True)
+
+
+def _cached_flow_credit(profile: str) -> dict[str, Any] | None:
+    seen = Store().get_setting(f"flow.credits.{profile}")
+    if not seen:
+        return None
+    flow = json.loads(seen)
+    return {
+        "profile": profile,
+        "credits": flow["credits"],
+        "source": "cached",
+        "at": flow.get("at"),
+    }
+
+
+def _saved_profiles(fallback: str) -> list[str]:
+    root = paths.home() / "profiles"
+    if root.is_dir():
+        found = sorted(p.name for p in root.iterdir() if p.is_dir())
+        if found:
+            return found
+    return [fallback]
+
+
+def _inspect_all_profiles(profiles: list[str], *, cached: bool) -> dict[str, Any]:
+    async def fetch_all() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for name in profiles:
+            email = _signed_in_as(name)
+            if cached:
+                info = _cached_flow_credit(name)
+                if info is None:
+                    rows.append(
+                        {
+                            "profile": name,
+                            "email": email,
+                            "authenticated": False,
+                            "credits": None,
+                            "error_type": "CacheMiss",
+                            "error": "no cached balance recorded",
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "profile": name,
+                            "email": email,
+                            "authenticated": True,
+                            "credits": info["credits"],
+                            "source": info["source"],
+                            "at": info["at"],
+                        }
+                    )
+                continue
+            try:
+                async with Studio(name) as studio:
+                    info = await studio.flow_credits()
+                rows.append(
+                    {
+                        "profile": name,
+                        "email": email,
+                        "authenticated": True,
+                        "credits": info["credits"],
+                        "source": info["source"],
+                        "at": info["at"],
+                    }
+                )
+            except (
+                FlowError,
+                CoolingDown,
+                OptionError,
+                ValueError,
+                chrome.ChromeError,
+                PlaywrightError,
+            ) as exc:
+                rows.append(
+                    {
+                        "profile": name,
+                        "email": email,
+                        "authenticated": False,
+                        "credits": None,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc).strip() or type(exc).__name__,
+                    }
+                )
+        return rows
+
+    entries = asyncio.run(fetch_all())
+    ok_count = sum(1 for row in entries if row["authenticated"])
+    status = "ok" if ok_count == len(entries) else ("partial" if ok_count else "error")
+    total_credits = sum(
+        row["credits"] for row in entries if isinstance(row.get("credits"), int)
+    )
+    return {
+        "status": status,
+        "total_credits": total_credits,
+        "profiles": entries,
+    }
+
+
+@main.command()
+@click.option("--all", "all_profiles", is_flag=True, help="Check all saved profiles.")
+@click.option(
+    "--cached", is_flag=True, help="Read cached Flow credit balance without opening Chrome."
+)
+@click.option("--no-music", is_flag=True, help="Skip reading Flow Music credit balance.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON.")
+@click.pass_obj
+def credits(
+    obj: dict[str, str],
+    all_profiles: bool,
+    cached: bool,
+    no_music: bool,
+    as_json: bool,
+) -> None:
+    """Credit balances: live Flow balance via `nzlxg` (or `--cached`) and Flow Music."""
+    profile = obj["profile"]
+    if all_profiles:
+        payload = _inspect_all_profiles(_saved_profiles(profile), cached=cached)
+        if not no_music and not cached:
+            payload["music"] = _run(
+                lambda studio: studio.music_library(0), profile, as_json=as_json
+            )
+        if as_json:
+            click.echo(json.dumps(payload, ensure_ascii=False, indent=1))
+            return
+        for item in payload["profiles"]:
+            bal = str(item["credits"]) if item["authenticated"] else "-"
+            status_text = "ok" if item["authenticated"] else item.get("error", "error")
+            email = item.get("email") or ""
+            click.echo(f"{item['profile']:<12}  {bal:>6}  {email:<28}  {status_text}")
+        click.echo(f"Total Flow credits: {payload['total_credits']}")
+        return
+
+    flow_info: dict[str, Any] | None
+    if cached:
+        flow_info = _cached_flow_credit(profile) or {
+            "profile": profile,
+            "credits": None,
+            "source": "cached",
+            "at": None,
+        }
     else:
-        click.echo("Flow: unknown until the next video (Flow reports it on submit)")
-    music = _run(lambda studio: studio.music_library(0), obj["profile"])
-    click.echo(f"Flow Music: {music['credits_remaining']} credits ({music['plan']})")
+        flow_info = _run(lambda studio: studio.flow_credits(), profile, as_json=as_json)
+
+    music_info: dict[str, Any] | None = None
+    if not no_music and not cached:
+        music_raw = _run(lambda studio: studio.music_library(0), profile, as_json=as_json)
+        music_info = {
+            "credits_remaining": music_raw["credits_remaining"],
+            "plan": music_raw["plan"],
+        }
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {"profile": profile, "flow": flow_info, "music": music_info},
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+        return
+
+    if flow_info and flow_info.get("credits") is not None:
+        if flow_info.get("source") == "cached" and flow_info.get("at"):
+            when = time.strftime("%m-%d %H:%M", time.localtime(flow_info["at"]))
+            click.echo(f"Flow: {flow_info['credits']} credits (cached at {when})")
+        else:
+            click.echo(f"Flow: {flow_info['credits']} credits (live)")
+    else:
+        click.echo("Flow: unknown (run without --cached to query Flow live)")
+    if music_info is not None:
+        click.echo(f"Flow Music: {music_info['credits_remaining']} credits ({music_info['plan']})")
 
 
 @main.command()
@@ -958,7 +1257,7 @@ def doctor(obj: dict[str, str], project: str | None, music: bool, as_json: bool)
     Opens menus and panes, reads them and closes them again; submits, uploads and renames
     nothing. Exits with 1 when a check fails.
     """
-    result = _run(lambda studio: studio.doctor(project, music), obj["profile"])
+    result = _run(lambda studio: studio.doctor(project, music), obj["profile"], as_json=as_json)
     if as_json:
         click.echo(json.dumps(result, ensure_ascii=False, indent=1))
     else:
@@ -982,7 +1281,7 @@ def media() -> None:
 @click.pass_obj
 def media_list(obj: dict[str, str], project: str | None, limit: int, as_json: bool) -> None:
     """List a project's media, newest first; `sw download` fetches any of them."""
-    result = _run(lambda studio: studio.media(project, limit), obj["profile"])
+    result = _run(lambda studio: studio.media(project, limit), obj["profile"], as_json=as_json)
     if as_json:
         click.echo(json.dumps(result, ensure_ascii=False, indent=1))
         return
@@ -1012,7 +1311,7 @@ def media_rename(
     if len(pairs) % 2:
         raise click.UsageError("give pairs: MEDIA_ID TITLE [MEDIA_ID TITLE ...]")
     names = dict(zip(pairs[::2], pairs[1::2], strict=True))
-    result = _run(lambda studio: studio.rename(names, project), obj["profile"])
+    result = _run(lambda studio: studio.rename(names, project), obj["profile"], as_json=as_json)
     if as_json:
         click.echo(json.dumps(result, ensure_ascii=False, indent=1))
         return
