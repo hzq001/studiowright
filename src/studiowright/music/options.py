@@ -11,12 +11,17 @@ from studiowright.flow.options import OptionError
 
 
 class MusicModel(Enum):
+    LYRIA_4 = "lyria-4"
     LYRIA_3_5 = "lyria-3.5"
     LYRIA_3_PRO = "lyria-3-pro"
 
     @property
     def label(self) -> str:
-        return {MusicModel.LYRIA_3_5: "Lyria 3.5", MusicModel.LYRIA_3_PRO: "Lyria 3 Pro"}[self]
+        return {
+            MusicModel.LYRIA_4: "Lyria 4",
+            MusicModel.LYRIA_3_5: "Lyria 3.5",
+            MusicModel.LYRIA_3_PRO: "Lyria 3 Pro",
+        }[self]
 
 
 class AudioFormat(Enum):

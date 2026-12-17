@@ -13,6 +13,8 @@ import json
 import logging
 import re
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -56,6 +58,16 @@ AUDIO_INPUT = "input[type='file'][accept^='audio']"
 IMAGE_INPUT = "input[type='file'][accept='image/*']"
 POPOVER = "[data-radix-popper-content-wrapper]"
 DIALOG = "[role='dialog']"
+#: Redesigned Producer chat compose modals (+ -> Style / Lyrics).
+STYLE_TEXTAREA = "textarea[placeholder*='Describe']"
+LYRICS_MODAL_TEXTAREA = "textarea[placeholder*='Write your lyrics']"
+MODAL_DONE = "button[aria-label='Done']"
+MODAL_CLOSE = "button[aria-label='Close']"
+SEED_INPUT = "input[aria-label='Seed']"
+SONG_LENGTH_RANGE = "input[type='range'][aria-label='Song length']"
+SEND_MESSAGE = "button[aria-label='Send message']"
+REMOVE_STYLE = "button[aria-label='Remove style']"
+REMOVE_LYRICS = "button[aria-label='Remove lyrics']"
 
 #: The Details section's cover preview (next to "Prompt image") once loaded, else null.
 COVER_LOADED_JS = r"""
@@ -70,8 +82,8 @@ COVER_LOADED_JS = r"""
 """
 
 #: Song kinds (``op_type``) each action makes.
-SONG_KINDS = {"audio__create_song"}
-EDIT_KINDS = {"audio__render_edit", "audio__create_song"}
+SONG_KINDS = {"audio__create_song", "lyria__generate_song"}
+EDIT_KINDS = {"audio__render_edit", "audio__create_song", "lyria__generate_song", "audio__modify_song"}
 TRIM_KINDS = {"audio__apply_effect"}
 STEM_KINDS = {"audio__split_stems"}
 #: Allowed difference between this computer's clock and Flow Music's.
@@ -79,18 +91,80 @@ CLOCK_SKEW_S = 30
 #: How long results may lag behind Flow Music's own "done".
 RESULT_GRACE_S = 180
 
+#: Mono-chat endpoints that run over a persistent SSE stream rather than per-turn /messages/<job>/stream.
+_MONO_SUBMIT_PATHS = (
+    "/mono/tool-call",
+    "/mono/conversation",
+    "/mono/conversation/sends",
+)
 #: Requests that start work on Flow Music's side (and may spend credits).
-_SUBMIT_PATHS = ("/producer/tool-call", "/conversation", "/producer/upload-audio")
+_SUBMIT_PATHS = (
+    "/producer/tool-call",
+    "/conversation",
+    "/conversation/sends",
+    *_MONO_SUBMIT_PATHS,
+    "/producer/upload-audio",
+)
 #: How long a pressed button may go without starting anything before it counts as not
 #: pressed (seen once: a session opened, nothing was sent, nothing was spent).
 START_GRACE_S = 45
 
 #: Replies whose failure means the action failed.
-_FAIL_PATHS = ("/producer", "/audio-create", "/conversation", "/video", "/download")
+_FAIL_PATHS = (
+    "/producer",
+    "/audio-create",
+    "/conversation",
+    "/mono/conversation",
+    "/mono/tool-call",
+    "/video",
+    "/download",
+)
 
 
 def _input_after(label: str) -> str:
     return f"xpath=//*[normalize-space(text())='{label}']/following::input[1]"
+
+
+def stream_download_url(
+    url: str,
+    target: Path,
+    *,
+    timeout_s: float = 120.0,
+) -> tuple[int, Path | None]:
+    """Stream a public media URL directly to ``target`` via a ``.part`` temp file.
+
+    Returns ``(200, target)`` on success or ``(http_status, None)`` on HTTP error.
+    Raises :class:`FlowError` on truncated bodies; propagates network timeouts/URL errors.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f"{target.name}.part")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", resp.getcode()))
+            if status != 200:
+                return status, None
+            cl_raw = resp.headers.get("Content-Length")
+            expected_len = int(cl_raw) if cl_raw and cl_raw.isdigit() else None
+            total = 0
+            with part.open("wb") as out:
+                while chunk := resp.read(256 * 1024):
+                    out.write(chunk)
+                    total += len(chunk)
+            if expected_len is not None and total != expected_len:
+                raise FlowError(
+                    f"incomplete download from {url}: got {total} bytes, expected {expected_len}"
+                )
+            part.replace(target)
+            return status, target
+    except urllib.error.HTTPError as exc:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        return exc.code, None
+    except BaseException:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        raise
 
 
 class NotStarted(FlowError):
@@ -122,6 +196,7 @@ class Watch:
         self.others: dict[str, str | None] = {}
         #: Work-starting requests the page sent (see ``_SUBMIT_PATHS``).
         self.submitted = 0
+        self.mono_submitted = False
         self._seen = 0
 
     def __enter__(self) -> Watch:
@@ -138,6 +213,8 @@ class Watch:
             path = request.url.split("/__api", 1)[1].split("?")[0]
             if path in _SUBMIT_PATHS:
                 self.submitted += 1
+            if path in _MONO_SUBMIT_PATHS:
+                self.mono_submitted = True
 
     def _on_response(self, response: Response) -> None:
         if "/__api/" in response.url:
@@ -173,10 +250,17 @@ class Watch:
             data: Any = None
             with contextlib.suppress(ValueError):
                 data = json.loads(text)
-            if path in ("/producer/tool-call", "/conversation") and isinstance(data, dict):
-                if data.get("job_id"):
-                    self.jobs.add(data["job_id"])
+            if path in _SUBMIT_PATHS and path != "/producer/upload-audio" and isinstance(data, dict):
+                if path in _MONO_SUBMIT_PATHS:
+                    self.mono_submitted = True
                     relevant = True
+                else:
+                    job_id = data.get("job_id") or (
+                        data.get("data", {}).get("job_id") if isinstance(data.get("data"), dict) else None
+                    )
+                    if job_id:
+                        self.jobs.add(job_id)
+                        relevant = True
             elif path.startswith("/messages/") and path.endswith("/stream"):
                 job = path.split("/")[2]
                 events = sse_events(text)
@@ -194,7 +278,14 @@ class Watch:
                     raise FlowError(f"Flow Music could not make the song: {reason}")
                 relevant = True
             elif path.startswith("/clips/auth-user") and isinstance(data, dict):
-                self.library = clips_in(data)
+                clips = clips_in(data)
+                self.library = clips
+                for clip in clips:
+                    if self._wanted(clip):
+                        self.clips[clip.clip_id] = clip
+                        relevant = True
+                    elif clip.clip_id not in self.known and self.kinds is not None:
+                        self.others[clip.clip_id] = clip.kind
             elif path == "/clips" and isinstance(data, dict):
                 for clip in clips_in(data):
                     if self._wanted(clip):
@@ -241,12 +332,20 @@ class Watch:
             idle = not (self.submitted or self.jobs or self.ops or self.clips)
             if start_s is not None and idle and time.monotonic() - begun > start_s:
                 raise NotStarted("Flow Music did not start the job; nothing was spent")
-            turn_done = self.jobs <= self.finished_jobs and (
-                not need_turn or bool(self.finished_jobs)
-            )
-            ops_done = all(o.get("status") == "complete" for o in self.ops.values())
             clips_done = len(self.ready_clips()) >= min_clips and all(
                 c.complete for c in self.clips.values()
+            )
+            if self.mono_submitted and min_clips > 0:
+                turn_done = clips_done
+            else:
+                turn_done = self.jobs <= self.finished_jobs and (
+                    not need_turn or bool(self.finished_jobs)
+                )
+            ops_done = all(o.get("status") == "complete" for o in self.ops.values())
+            effective_settle = (
+                max(settle_s, 10.0)
+                if (self.mono_submitted and min_clips > 0 and settle_s >= 1.0 and len(self.ready_clips()) < 2)
+                else settle_s
             )
             extra = until(self) if until else True
             if turn_done and ops_done and self.jobs and not clips_done:
@@ -262,7 +361,7 @@ class Watch:
                 finished_at = None
             if turn_done and ops_done and clips_done and extra:
                 settled_at = settled_at or time.monotonic()
-                if time.monotonic() - settled_at >= settle_s:
+                if time.monotonic() - settled_at >= effective_settle:
                     return
             else:
                 settled_at = None
@@ -279,6 +378,7 @@ class MusicPage:
         self.session = session
         self.credits_remaining: float | None = None
         self.plan: str | None = None
+        self.seen_clip_ids: set[str] = set()
 
     # --- navigation -----------------------------------------------------------------------
     @classmethod
@@ -296,9 +396,17 @@ class MusicPage:
             with contextlib.suppress(Exception):
                 bodies[response.url.split("/__api")[1].split("?")[0]] = await response.text()
 
+        async def grab_clips(response: Response) -> None:
+            with contextlib.suppress(Exception):
+                payload = json.loads(await response.text())
+                if isinstance(payload, dict):
+                    self.seen_clip_ids.update(c.clip_id for c in clips_in(payload))
+
         def on_response(response: Response) -> None:
             if read_billing and "/__api/billing/" in response.url:
                 tasks.append(asyncio.ensure_future(grab(response)))
+            elif "/__api/clips" in response.url:
+                tasks.append(asyncio.ensure_future(grab_clips(response)))
 
         self.page.on("response", on_response)
         try:
@@ -358,6 +466,7 @@ class MusicPage:
                 watch.digest()
         if watch.library is None:
             raise FlowError("the song library did not load")
+        self.seen_clip_ids.update(c.clip_id for c in watch.library)
         return watch.library
 
     async def resolve(self, song: str) -> Clip | str:
@@ -388,38 +497,123 @@ class MusicPage:
         if await button.count() and await button.first.get_attribute("aria-expanded") == "false":
             await button.first.click()
 
-    async def compose(self, request: MusicRequest) -> None:
+    async def wait_session_ready(self, timeout_s: float = 10.0) -> None:
+        """Wait for Producer chat box and SPA redirect from /session to /session/<uuid>."""
+        await self.page.locator(CHAT_BOX).wait_for(state="visible", timeout=int(timeout_s * 1000))
+        deadline = time.monotonic() + timeout_s
+        while "/session/" not in self.page.url and time.monotonic() < deadline:
+            await self.page.wait_for_timeout(250)
+
+    async def clear_draft_chips(self) -> None:
+        """Remove leftover Style or Lyrics draft chips attached to the Producer composer."""
+        for selector in (REMOVE_STYLE, REMOVE_LYRICS):
+            while await self.page.locator(selector).count():
+                await self.page.locator(selector).first.click()
+                await self.page.wait_for_timeout(150)
+
+    async def open_composer_modal(self, menu_item: str, timeout_s: float = 8.0) -> None:
+        """Open a Producer chat modal via the '+' menu (e.g. Style or Lyrics)."""
         page = self.page
-        sound = page.locator(SOUND)
-        if not await sound.is_visible():
-            await page.locator(COMPOSE_TOGGLE).click()
-        await sound.wait_for(state="visible", timeout=10_000)
+        for attempt in range(3):
+            await page.locator(ATTACH).first.click()
+            item = page.get_by_role("menuitem", name=menu_item).first
+            await item.wait_for(state="visible", timeout=int(timeout_s * 1000))
+            await item.click()
+            await page.wait_for_timeout(400)
+            if await page.locator(MODAL_DONE).count() or await page.locator(MODAL_CLOSE).count():
+                return
+            if attempt < 2:
+                await page.wait_for_timeout(1000)
+        raise FlowError(f"Flow Music {menu_item} modal did not open")
+
+    async def close_composer_modal(self) -> None:
+        """Commit and close the active Style or Lyrics modal via Done (or Close when unchanged)."""
+        done = self.page.locator(MODAL_DONE).last
+        if await done.count() and await done.is_visible():
+            await done.click()
+            await self.page.wait_for_timeout(250)
+            return
+        await self.page.locator(MODAL_CLOSE).last.click()
+        await self.page.wait_for_timeout(250)
+
+    async def select_style_model(self, model: MusicModel) -> None:
+        """Pick the requested Lyria model inside the Style modal dropdown or fail explicitly."""
+        page = self.page
+        trigger = page.locator("button").filter(has_text=re.compile(r"^Lyria\b")).last
+        await trigger.click()
+        popover = page.locator(POPOVER).last
+        buttons = popover.locator("button")
+        offered = [label.strip() for label in await buttons.all_inner_texts() if label.strip()]
+        for idx, label in enumerate(offered):
+            if label.lower() == model.label.lower():
+                await buttons.nth(idx).click()
+                await page.wait_for_timeout(150)
+                return
+        await page.keyboard.press("Escape")
+        available = ", ".join(offered) if offered else "none"
+        raise FlowError(
+            f"Model {model.label!r} is not available in Flow Music; available models: {available}"
+        )
+
+    async def set_style_bpm(self, bpm: int) -> None:
+        """Fill BPM inside the Style modal BPM popover."""
+        page = self.page
+        await page.locator("button").filter(has_text=re.compile(r"^BPM\b")).last.click()
+        bpm_input = page.locator(POPOVER).last.locator("input").last
+        await bpm_input.fill(str(bpm))
+        await bpm_input.press("Enter")
+        await page.keyboard.press("Escape")
+
+    async def set_style_duration(self, length_s: int) -> None:
+        """Set Duration via the Style modal Song length range slider."""
+        page = self.page
+        await page.locator("button").filter(has_text=re.compile(r"^Duration\b")).last.click()
+        await page.locator(SONG_LENGTH_RANGE).last.fill(str(length_s))
+        await page.keyboard.press("Escape")
+
+    async def compose(self, request: MusicRequest) -> None:
+        """Populate the Producer chat UI via + -> Style and + -> Lyrics modals."""
+        page = self.page
+        await self.wait_session_ready()
+        await self.clear_draft_chips()
+
+        await self.open_composer_modal("Style")
+        style_box = page.locator(STYLE_TEXTAREA).first
+        await style_box.wait_for(state="visible", timeout=10_000)
+        await style_box.fill(request.sound)
+        await self.select_style_model(request.model)
+        if request.bpm:
+            await self.set_style_bpm(request.bpm)
+        if request.length_s:
+            await self.set_style_duration(request.length_s)
+        if request.seed is not None:
+            await page.locator(SEED_INPUT).last.fill(str(request.seed))
+        await self.close_composer_modal()
+
+        await self.open_composer_modal("Lyrics")
         await self._switch(INSTRUMENTAL, request.instrumental)
         if not request.instrumental:
-            await page.locator(LYRICS).fill(request.lyrics or "")
-        await sound.fill(request.sound)
-        await self._switch(ADVANCED, True)
-        await page.locator(_input_after("BPM")).fill(str(request.bpm) if request.bpm else "")
-        length = page.locator(_input_after("Length"))
-        await length.fill(format_length(request.length_s) if request.length_s else "")
-        await length.press("Tab")
-        await page.locator(_input_after("Seed")).fill(
-            str(request.seed) if request.seed is not None else ""
+            lyrics_box = page.locator(LYRICS_MODAL_TEXTAREA).first
+            await lyrics_box.wait_for(state="visible", timeout=10_000)
+            await lyrics_box.fill(request.lyrics or "")
+        await self.close_composer_modal()
+
+        if request.cover and request.cover.image is not None:
+            await self.attach_image(request.cover.image, confirm_rights=False)
+
+        notes: list[str] = []
+        if request.title:
+            notes.append(f'Title: "{request.title}"')
+        if request.cover and request.cover.prompt:
+            notes.append(f"Cover art: {request.cover.prompt}")
+        if notes:
+            await page.locator(CHAT_BOX).first.fill("\n".join(notes))
+
+        log.info(
+            "Producer compose ready (model=%s, instrumental=%s)",
+            request.model.value,
+            request.instrumental,
         )
-        model = page.get_by_role("button", name=request.model.label)
-        if not await model.count():
-            for other in ("Lyria 3.5", "Lyria 3 Pro"):
-                button = page.get_by_role("button", name=other)
-                if await button.count():
-                    await button.first.click()
-                    await (
-                        page.get_by_role("menuitem")
-                        .filter(has_text=request.model.label)
-                        .first.click()
-                    )
-                    break
-        await self._details(request.title, request.cover)
-        log.info("compose panel filled (instrumental=%s)", request.instrumental)
 
     async def _details(self, title: str | None, cover: Cover | None) -> None:
         await self._expand("Details")
@@ -552,15 +746,30 @@ class MusicPage:
         kinds: set[str] | None = None,
         timeout_s: float = 600,
     ) -> Watch:
-        """Press the compose panel's Generate and wait for the new songs."""
+        """Press Generate (legacy/edit panel) or Send message (Producer chat) and wait for songs."""
 
         async def press() -> None:
-            await self.page.get_by_role("button", name="Generate", exact=True).last.click()
-            log.info("music generation submitted")
+            legacy = self.page.get_by_role("button", name="Generate", exact=True)
+            if await legacy.count() and await legacy.last.is_visible():
+                await legacy.last.click()
+                log.info("music generation submitted")
+                return
+            send = self.page.locator(SEND_MESSAGE).first
+            deadline = time.monotonic() + 15.0
+            while not await send.is_enabled():
+                if time.monotonic() > deadline:
+                    raise FlowError("the Send message button did not become enabled")
+                await asyncio.sleep(0.25)
+            await send.click()
+            log.info("music generation submitted via Producer chat")
 
-        return await self._run(
-            press, known=known, kinds=kinds, timeout_s=timeout_s, press_again=True
+        merged_known = set(known or ()) | self.seen_clip_ids
+        watch = await self._run(
+            press, known=merged_known, kinds=kinds, timeout_s=timeout_s, press_again=True
         )
+        if watch is not None:
+            self.seen_clip_ids.update(watch.clips.keys())
+        return watch
 
     async def variation(self, clip_id: str) -> Watch:
         await self.goto_song(clip_id)
@@ -601,12 +810,24 @@ class MusicPage:
             url = clip.wav_url if audio_format is AudioFormat.WAV else None
             url = clip.audio_url if audio_format is AudioFormat.M4A else url
         if url:
-            response = await self.page.context.request.get(url)
-            if response.status == 200:
-                target.write_bytes(await response.body())
-                return target
-            # Edited songs list a WAV URL before the file exists; the menu converts on demand.
-            log.info("storage answered HTTP %s; using the Download menu", response.status)
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    status, saved = await asyncio.to_thread(
+                        stream_download_url, url, target, timeout_s=120.0
+                    )
+                    if status == 200 and saved is not None:
+                        return saved
+                    # Edited songs list a WAV URL before the file exists; the menu converts on demand.
+                    log.info("storage answered HTTP %s; using the Download menu", status)
+                    last_exc = None
+                    break
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        log.warning("streaming download attempt 1 failed (%s); retrying", exc)
+            if last_exc is not None:
+                log.warning("streaming download failed (%s); falling back to Download menu", last_exc)
         clip_id = clip.clip_id if isinstance(clip, Clip) else clip
         await self.goto_song(clip_id)
         saved = await capture_download(
