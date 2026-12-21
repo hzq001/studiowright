@@ -276,7 +276,9 @@ class _FakeLocator:
             return "true" if self._page.instrumental else "false"
         return None
 
-    async def click(self, **_: Any) -> None:
+    async def click(self, **kwargs: Any) -> None:
+        if not kwargs.get("force"):
+            raise TimeoutError(f"asleep-display rAF stall requires force=True on {self._kind}")
         self._page._click(self._kind, self._key)
 
     async def fill(self, value: str, **_: Any) -> None:
@@ -642,6 +644,18 @@ async def test_music_page_compose_new_producer_ui_instrumental_and_vocal() -> No
     await mp_gen.generate(kinds=page_mod.SONG_KINDS)
     assert "click:send_message" in fake_gen.actions
     mp_gen._run = orig_run  # type: ignore[method-assign]
+
+
+async def test_clear_draft_chips_clicks_hover_only_remove_button() -> None:
+    from studiowright.music.page import MusicPage
+
+    fake = _FakeProducerPage()
+    fake.has_style_chip = True
+    fake.has_lyrics_chip = True
+    mp = MusicPage(fake, None)  # type: ignore[arg-type]
+    await mp.clear_draft_chips()
+    assert fake.has_style_chip is False
+    assert fake.has_lyrics_chip is False
 
 
 async def test_watch_reports_a_job_that_never_started() -> None:

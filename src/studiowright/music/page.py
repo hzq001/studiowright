@@ -490,12 +490,12 @@ class MusicPage:
     async def _switch(self, selector: str, on: bool) -> None:
         switch = self.page.locator(selector)
         if (await switch.get_attribute("aria-checked") == "true") != on:
-            await switch.click()
+            await switch.click(force=True)
 
     async def _expand(self, name: str) -> None:
         button = self.page.locator(SECTION.format(name=name))
         if await button.count() and await button.first.get_attribute("aria-expanded") == "false":
-            await button.first.click()
+            await button.first.click(force=True)
 
     async def wait_session_ready(self, timeout_s: float = 10.0) -> None:
         """Wait for Producer chat box and SPA redirect from /session to /session/<uuid>."""
@@ -507,18 +507,22 @@ class MusicPage:
     async def clear_draft_chips(self) -> None:
         """Remove leftover Style or Lyrics draft chips attached to the Producer composer."""
         for selector in (REMOVE_STYLE, REMOVE_LYRICS):
-            while await self.page.locator(selector).count():
-                await self.page.locator(selector).first.click()
+            for _ in range(10):
+                if not await self.page.locator(selector).count():
+                    break
+                # Remove buttons render with opacity-0 until chip hover; force click avoids 30s visibility stall.
+                await self.page.locator(selector).first.click(force=True)
                 await self.page.wait_for_timeout(150)
 
     async def open_composer_modal(self, menu_item: str, timeout_s: float = 8.0) -> None:
         """Open a Producer chat modal via the '+' menu (e.g. Style or Lyrics)."""
         page = self.page
         for attempt in range(3):
-            await page.locator(ATTACH).first.click()
+            # force=True bypasses Playwright's rAF stability wait, which stalls while macOS display sleeps.
+            await page.locator(ATTACH).first.click(force=True)
             item = page.get_by_role("menuitem", name=menu_item).first
             await item.wait_for(state="visible", timeout=int(timeout_s * 1000))
-            await item.click()
+            await item.click(force=True)
             await page.wait_for_timeout(400)
             if await page.locator(MODAL_DONE).count() or await page.locator(MODAL_CLOSE).count():
                 return
@@ -530,23 +534,23 @@ class MusicPage:
         """Commit and close the active Style or Lyrics modal via Done (or Close when unchanged)."""
         done = self.page.locator(MODAL_DONE).last
         if await done.count() and await done.is_visible():
-            await done.click()
+            await done.click(force=True)
             await self.page.wait_for_timeout(250)
             return
-        await self.page.locator(MODAL_CLOSE).last.click()
+        await self.page.locator(MODAL_CLOSE).last.click(force=True)
         await self.page.wait_for_timeout(250)
 
     async def select_style_model(self, model: MusicModel) -> None:
         """Pick the requested Lyria model inside the Style modal dropdown or fail explicitly."""
         page = self.page
         trigger = page.locator("button").filter(has_text=re.compile(r"^Lyria\b")).last
-        await trigger.click()
+        await trigger.click(force=True)
         popover = page.locator(POPOVER).last
         buttons = popover.locator("button")
         offered = [label.strip() for label in await buttons.all_inner_texts() if label.strip()]
         for idx, label in enumerate(offered):
             if label.lower() == model.label.lower():
-                await buttons.nth(idx).click()
+                await buttons.nth(idx).click(force=True)
                 await page.wait_for_timeout(150)
                 return
         await page.keyboard.press("Escape")
@@ -558,7 +562,7 @@ class MusicPage:
     async def set_style_bpm(self, bpm: int) -> None:
         """Fill BPM inside the Style modal BPM popover."""
         page = self.page
-        await page.locator("button").filter(has_text=re.compile(r"^BPM\b")).last.click()
+        await page.locator("button").filter(has_text=re.compile(r"^BPM\b")).last.click(force=True)
         bpm_input = page.locator(POPOVER).last.locator("input").last
         await bpm_input.fill(str(bpm))
         await bpm_input.press("Enter")
@@ -567,7 +571,7 @@ class MusicPage:
     async def set_style_duration(self, length_s: int) -> None:
         """Set Duration via the Style modal Song length range slider."""
         page = self.page
-        await page.locator("button").filter(has_text=re.compile(r"^Duration\b")).last.click()
+        await page.locator("button").filter(has_text=re.compile(r"^Duration\b")).last.click(force=True)
         await page.locator(SONG_LENGTH_RANGE).last.fill(str(length_s))
         await page.keyboard.press("Escape")
 
@@ -751,7 +755,7 @@ class MusicPage:
         async def press() -> None:
             legacy = self.page.get_by_role("button", name="Generate", exact=True)
             if await legacy.count() and await legacy.last.is_visible():
-                await legacy.last.click()
+                await legacy.last.click(force=True)
                 log.info("music generation submitted")
                 return
             send = self.page.locator(SEND_MESSAGE).first
@@ -760,7 +764,7 @@ class MusicPage:
                 if time.monotonic() > deadline:
                     raise FlowError("the Send message button did not become enabled")
                 await asyncio.sleep(0.25)
-            await send.click()
+            await send.click(force=True)
             log.info("music generation submitted via Producer chat")
 
         merged_known = set(known or ()) | self.seen_clip_ids
